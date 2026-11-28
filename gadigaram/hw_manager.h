@@ -51,8 +51,10 @@ uint32_t hw_last_touch_ms();
 void hw_reset_inactivity();
 bool hw_consume_wake_event();
 
-// RTC time
+// RTC time & NTP internet sync
 GadTime hw_get_time();
+void hw_start_ntp_sync_async();
+bool hw_time_is_synced();
 
 // Power telemetry
 GadPowerInfo hw_get_power();

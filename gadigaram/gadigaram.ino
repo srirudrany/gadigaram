@@ -90,6 +90,7 @@ void setup() {
   }
 
   audio_init();
+  hw_start_ntp_sync_async();
 
   // Build all 8 screens once in PSRAM for instant, zero-stutter switching
   s_screens[SCR_SLEEP]  = ui_sleep_create();

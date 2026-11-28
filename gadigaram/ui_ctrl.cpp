@@ -41,6 +41,7 @@ static void wifi_tile_cb(lv_event_t *) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(cfg.wifi_ssid, cfg.wifi_pass);
     lv_label_set_text(s_wifi_sub, "CONNECTING...");
+    hw_start_ntp_sync_async();
   } else {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);

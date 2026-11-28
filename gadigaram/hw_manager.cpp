@@ -60,6 +60,8 @@ static bool s_pwr_short_evt = false;
 static bool s_boot_evt = false;
 static bool s_last_boot_state = true;
 static uint32_t s_last_pwr_poll_ms = 0;
+static volatile bool s_ntp_synced = false;
+static volatile bool s_ntp_task_running = false;
 
 static const char *PIN_SALT = "GADIGARAM_V2_SALT_7262";
 static const uint8_t PIN_SCHEMA_VER = 2;
@@ -470,9 +472,9 @@ void hw_enter_sleep_power() {
   s_sleeping = true;
   // Dim AMOLED to crisp low-power AOD brightness (only analog time stays visible)
   s_gfx->setBrightness(32);
-  // Turn off speaker amp & WiFi to save power
+  // Turn off speaker amp & WiFi to save power (unless initial NTP sync is in progress)
   digitalWrite(46, LOW);
-  if (WiFi.getMode() != WIFI_OFF) {
+  if (!s_ntp_task_running && WiFi.getMode() != WIFI_OFF) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
   }
@@ -509,6 +511,65 @@ bool hw_consume_wake_event() {
     return true;
   }
   return false;
+}
+
+static void ntp_sync_task(void *param) {
+  LV_UNUSED(param);
+  if (!s_cfg.has_wifi) {
+    s_ntp_task_running = false;
+    vTaskDelete(NULL);
+    return;
+  }
+
+  USBSerial.printf("[NTP] Connecting to Wi-Fi: %s\n", s_cfg.wifi_ssid);
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(s_cfg.wifi_ssid, s_cfg.wifi_pass);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 10000) {
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    USBSerial.println("[NTP] Wi-Fi connected, syncing IST (UTC+5:30)...");
+    configTime(19800, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 6000)) {
+      uint16_t yr = timeinfo.tm_year + 1900;
+      uint8_t mo = timeinfo.tm_mon + 1;
+      uint8_t dy = timeinfo.tm_mday;
+      uint8_t hr = timeinfo.tm_hour;
+      uint8_t mn = timeinfo.tm_min;
+      uint8_t sc = timeinfo.tm_sec;
+      if (s_rtc_ok) {
+        s_rtc.setDateTime(yr, mo, dy, hr, mn, sc);
+      }
+      s_ntp_synced = true;
+      USBSerial.printf("[NTP] RTC synced: %04u-%02u-%02u %02u:%02u:%02u\n", yr, mo, dy, hr, mn, sc);
+    } else {
+      USBSerial.println("[NTP] Time sync timeout");
+    }
+  } else {
+    USBSerial.println("[NTP] Wi-Fi connect failed");
+  }
+
+  s_ntp_task_running = false;
+  if (s_sleeping && WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+  vTaskDelete(NULL);
+}
+
+void hw_start_ntp_sync_async() {
+  if (s_ntp_task_running || !s_cfg.has_wifi) return;
+  s_ntp_task_running = true;
+  xTaskCreatePinnedToCore(ntp_sync_task, "gad_ntp", 6144, NULL, 1, NULL, 0);
+}
+
+bool hw_time_is_synced() {
+  return s_ntp_synced;
 }
 
 GadTime hw_get_time() {
