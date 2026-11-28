@@ -1,0 +1,71 @@
+#pragma once
+
+#include <Arduino.h>
+#include <lvgl.h>
+#include "gadigaram_theme.h"
+
+struct GadTime {
+  uint16_t year;
+  uint8_t month;
+  uint8_t day;
+  uint8_t hour;
+  uint8_t minute;
+  uint8_t second;
+  uint8_t weekday; // 0=SUN .. 6=SAT
+};
+
+struct GadConfig {
+  char wifi_ssid[64];
+  char wifi_pass[64];
+  char gemini_api_key[128];
+  bool has_wifi;
+  bool has_gemini;
+};
+
+struct GadPowerInfo {
+  int battery_percent;
+  int battery_mv;
+  bool charging;
+  bool vbus_in;
+};
+
+// Initialize display, touch, PMIC, RTC, SD card, NVS security, and LVGL
+bool hw_init();
+
+// Periodic hardware tick (polls AXP2101 PWR button, BOOT button, battery telemetry)
+void hw_tick();
+
+// Flush LVGL framebuffer to CO5300 AMOLED
+void hw_flush_display();
+
+// Display brightness & sleep power management
+void hw_set_brightness(uint8_t level);
+uint8_t hw_get_brightness();
+void hw_enter_sleep_power();
+void hw_exit_sleep_power();
+bool hw_is_sleeping();
+void hw_set_sleeping(bool sleeping);
+
+// Touch-to-wake and 5-second inactivity tracking
+uint32_t hw_last_touch_ms();
+void hw_reset_inactivity();
+bool hw_consume_wake_event();
+
+// RTC time
+GadTime hw_get_time();
+
+// Power telemetry
+GadPowerInfo hw_get_power();
+
+// SD card status & config
+bool hw_sd_mounted();
+uint64_t hw_sd_size_mb();
+const GadConfig &hw_get_config();
+
+// PIN security (salted SHA-256 in ESP32 NVS)
+bool hw_verify_pin(const char *pin);
+void hw_set_pin(const char *pin);
+
+// Physical button events (consumed once)
+bool hw_consume_pwr_short_press();
+bool hw_consume_boot_press();
