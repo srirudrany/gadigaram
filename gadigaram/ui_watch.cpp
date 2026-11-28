@@ -93,22 +93,36 @@ static void draw_thick_line(uint16_t *buf, int w, int h, float x0, float y0, flo
   }
 }
 
-// Signed distance (< 0 inside) for a right-angle triangle spandrel molded simultaneously to:
-// 1) the rounded physical AMOLED outer bezel (margin=10, corner_r=44)
-// 2) the circular main dial moat (radius=187 around screen center)
-// 3) a clean vertical inner cut separating top-left/top-right around the top date pill
+// Polynomial smooth-max for silky industrial fillets at every triangle tip & arc junction
+static inline float sdf_smax(float a, float b, float k) {
+  float h = max(k - fabsf(a - b), 0.0f) / k;
+  return max(a, b) + h * h * k * 0.25f;
+}
+
+static inline uint16_t blend565(uint16_t bg, uint16_t fg, float a) {
+  if (a <= 0.0f) return bg;
+  if (a >= 1.0f) return fg;
+  uint8_t br = (bg >> 11) & 0x1F, bgc = (bg >> 5) & 0x3F, bb = bg & 0x1F;
+  uint8_t fr = (fg >> 11) & 0x1F, fgc = (fg >> 5) & 0x3F, fb = fg & 0x1F;
+  uint8_t r = (uint8_t)(br + (fr - br) * a);
+  uint8_t g = (uint8_t)(bgc + (fgc - bgc) * a);
+  uint8_t b = (uint8_t)(bb + (fb - bb) * a);
+  return (r << 11) | (g << 5) | b;
+}
+
+// Signed distance (< 0 inside) for a smoothly filleted right-angle triangle spandrel
+// molded to BOTH the curved AMOLED bezel (bezel_r=58) AND the central circular dial (R=186)
 static float corner_spandrel_sdf(int sx, int sy, int cid) {
-  // Mirror into top-left quadrant coordinates (mx, my)
   float mx = (cid == 1 || cid == 3) ? (float)(GAD_W - 1 - sx) : (float)sx;
   float my = (cid == 2 || cid == 3) ? (float)(GAD_H - 1 - sy) : (float)sy;
 
-  const float margin = 10.0f;
-  const float bezel_r = 44.0f;
-  const float dial_moat_r = 187.0f;
-  const float x_cut = (cid == 0 || cid == 1) ? 142.0f : 158.0f;
+  const float margin = 12.0f;
+  const float bezel_r = 58.0f;
+  const float dial_moat_r = 186.0f;
+  const float x_cut = (cid == 0 || cid == 1) ? 140.0f : 156.0f;
   const float y_cut = 136.0f;
 
-  // 1. Rounded outer bezel boundary (top-left corner of rounded rect)
+  // 1. Curved outer bezel boundary matching the physical AMOLED corner radius
   float d_left = margin - mx;
   float d_top  = margin - my;
   float d_outer = max(d_left, d_top);
@@ -118,16 +132,17 @@ static float corner_spandrel_sdf(int sx, int sy, int cid) {
     d_outer = sqrtf(dx * dx + dy * dy) - bezel_r;
   }
 
-  // 2. Concave hypotenuse hugging the main dial
+  // 2. Concave circular hypotenuse concentric with the central dial
   float dcx = (float)sx - (float)SCREEN_CX;
   float dcy = (float)sy - (float)SCREEN_CY;
   float d_dial = dial_moat_r - sqrtf(dcx * dcx + dcy * dcy);
 
-  // 3. Clean leg cuts with subtle rounding
+  // 3. Smoothly filleted leg terminations (eliminates boxy 90-degree corners!)
   float d_right = mx - x_cut;
   float d_bot   = my - y_cut;
 
-  return max(max(d_outer, d_dial), max(d_right, d_bot));
+  float d_box = sdf_smax(d_outer, sdf_smax(d_right, d_bot, 20.0f), 20.0f);
+  return sdf_smax(d_box, d_dial, 18.0f);
 }
 
 static void render_corner_spandrel(CornerBtn &cb) {
@@ -135,27 +150,28 @@ static void render_corner_spandrel(CornerBtn &cb) {
 
   const uint16_t bg_void = C565_VOID;
   const uint16_t rim_col = cb.pressed ? C565_CHALK : rgb888_to_565(cb.accent_hex);
-  const uint16_t rim_dim = rgb888_to_565(0x332F2A);
+  const uint16_t rim_dim = rgb888_to_565(0x3D3831);
 
   for (int ly = 0; ly < CORN_H; ly++) {
     int sy = cb.y0 + ly;
-    // Subtle vertical anodized aluminum gradient
-    uint8_t shade = cb.pressed ? 44 : (uint8_t)(34 - (ly * 14) / CORN_H);
+    uint8_t shade = cb.pressed ? 46 : (uint8_t)(35 - (ly * 14) / CORN_H);
     uint16_t fill_col = rgb888_to_565(((uint32_t)shade << 16) | ((uint32_t)(shade - 2) << 8) | (shade - 5));
 
     for (int lx = 0; lx < CORN_W; lx++) {
       int sx = cb.x0 + lx;
       float d = corner_spandrel_sdf(sx, sy, cb.corner_id);
-      if (d > 0.0f) {
+      if (d >= 1.0f) {
         cb.buf[ly * CORN_W + lx] = bg_void;
-      } else if (d > -2.0f) {
-        // Highlight the concave dial-hugging arc & outer rim
+      } else {
         float dcx = (float)sx - (float)SCREEN_CX;
         float dcy = (float)sy - (float)SCREEN_CY;
-        bool on_dial_arc = (sqrtf(dcx * dcx + dcy * dcy) < 191.0f);
-        cb.buf[ly * CORN_W + lx] = (on_dial_arc || cb.pressed) ? rim_col : rim_dim;
-      } else {
-        cb.buf[ly * CORN_W + lx] = fill_col;
+        bool on_dial_arc = (sqrtf(dcx * dcx + dcy * dcy) < 194.0f);
+        uint16_t border_c = (on_dial_arc || cb.pressed) ? rim_col : rim_dim;
+
+        uint16_t inner = (d > -2.2f) ? border_c : fill_col;
+        // 1px anti-aliased edge smoothing
+        float alpha = constrain(1.0f - d, 0.0f, 1.0f);
+        cb.buf[ly * CORN_W + lx] = (d > 0.0f) ? blend565(bg_void, border_c, alpha) : inner;
       }
     }
   }
