@@ -145,33 +145,58 @@ static float corner_spandrel_sdf(int sx, int sy, int cid) {
   return sdf_smax(d_box, d_dial, 16.0f);
 }
 
+static inline float smoothstepf(float edge0, float edge1, float x) {
+  float t = constrain((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
 static void render_corner_spandrel(CornerBtn &cb) {
   if (!cb.buf) return;
 
   const uint16_t bg_void = C565_VOID;
-  const uint16_t rim_col = cb.pressed ? rgb888_to_565(0xF2ECE0) : rgb888_to_565(cb.accent_hex);
-  const uint16_t rim_dim = rgb888_to_565(0x2D3340);
+
+  // Apple x Teenage Engineering warm metallic gold & international burnt-orange palette
+  // accent_hex carries the button's signature warm core color (gold or burnt orange)
+  uint8_t ar = (cb.accent_hex >> 16) & 0xFF;
+  uint8_t ag = (cb.accent_hex >> 8) & 0xFF;
+  uint8_t ab = cb.accent_hex & 0xFF;
+
+  // Deep warm shadow tone for vertical metallic sheen
+  uint16_t core_hi = rgb888_to_565(cb.accent_hex);
+  uint16_t core_lo = rgb888_to_565(((uint32_t)(ar * 55 / 100) << 16) |
+                                   ((uint32_t)(ag * 50 / 100) << 8) |
+                                   (ab * 45 / 100));
+  uint16_t press_hi = rgb888_to_565(0xFFF3DC);
 
   for (int ly = 0; ly < CORN_H; ly++) {
     int sy = cb.y0 + ly;
-    // Brushed gunmetal-titanium horological finish
-    uint8_t base = cb.pressed ? 44 : (uint8_t)(30 - (ly * 11) / CORN_H);
-    uint16_t fill_col = rgb888_to_565(((uint32_t)base << 16) | ((uint32_t)(base + 4) << 8) | (base + 11));
+    // Soft metallic sheen gradient across the button face
+    float grad_t = (float)ly / (float)(CORN_H - 1);
+    if (cb.corner_id >= 2) grad_t = 1.0f - grad_t; // light source toward dial center
+    uint16_t body_col = blend565(core_hi, core_lo, grad_t * 0.65f);
+    if (cb.pressed) body_col = blend565(body_col, press_hi, 0.45f);
 
     for (int lx = 0; lx < CORN_W; lx++) {
       int sx = cb.x0 + lx;
       float d = corner_spandrel_sdf(sx, sy, cb.corner_id);
-      if (d >= 1.0f) {
+
+      // Soft 16px Gaussian-like Hermite blur feathering seamlessly into the OLED void background
+      // d <= -14: full luminous warm gold/orange core
+      // d in (-14 .. +6): silky blurred glow dissolving into #0C0B0A
+      if (d >= 6.0f) {
         cb.buf[ly * CORN_W + lx] = bg_void;
       } else {
+        float feather = 1.0f - smoothstepf(-14.0f, 6.0f, d);
+        // Subtle specular frosted-glass rim highlight near the concave dial arc
         float dcx = (float)sx - (float)SCREEN_CX;
         float dcy = (float)sy - (float)SCREEN_CY;
-        bool on_dial_arc = (sqrtf(dcx * dcx + dcy * dcy) < 194.0f);
-        uint16_t border_c = (on_dial_arc || cb.pressed) ? rim_col : rim_dim;
+        float dial_dist = sqrtf(dcx * dcx + dcy * dcy);
+        float arc_sheen = (dial_dist < 198.0f && d < 0.0f && d > -10.0f) ? 0.25f : 0.0f;
 
-        uint16_t inner = (d > -2.2f) ? border_c : fill_col;
-        float alpha = constrain(1.0f - d, 0.0f, 1.0f);
-        cb.buf[ly * CORN_W + lx] = (d > 0.0f) ? blend565(bg_void, border_c, alpha) : inner;
+        uint16_t lit_col = blend565(body_col, press_hi, arc_sheen);
+        // Soft ambient halo intensity curve so it feels backlit & organic
+        float glow_alpha = feather * (cb.pressed ? 0.96f : 0.78f);
+        cb.buf[ly * CORN_W + lx] = blend565(bg_void, lit_col, glow_alpha);
       }
     }
   }
@@ -349,26 +374,26 @@ static void create_corner_spandrel(int idx, int x0, int y0, const char *title, c
 
   render_corner_spandrel(cb);
 
-  // Crisp label & accent sub-tag positioned inside the fat centroid of the right-angle triangle
+  // Crisp high-contrast Apple x TE typography nestled in the luminous warm core
   lv_obj_t *dot = lv_obj_create(cb.canvas);
-  lv_obj_set_size(dot, 6, 6);
+  lv_obj_set_size(dot, 5, 5);
   lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_bg_color(dot, lv_color_hex(accent_hex), 0);
+  lv_obj_set_style_bg_color(dot, lv_color_hex(0xFFF6E6), 0);
   lv_obj_set_style_border_width(dot, 0, 0);
   lv_obj_clear_flag(dot, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-  lv_obj_set_pos(dot, lbl_x + 22, lbl_y - 10);
+  lv_obj_set_pos(dot, lbl_x + 20, lbl_y - 10);
 
   lv_obj_t *t = lv_label_create(cb.canvas);
   lv_label_set_text(t, title);
   lv_obj_set_style_text_font(t, &lv_font_montserrat_12, 0);
-  lv_obj_set_style_text_color(t, LV_COL_CHALK, 0);
+  lv_obj_set_style_text_color(t, lv_color_hex(0xFFF8EC), 0);
   lv_obj_set_style_text_letter_space(t, 1, 0);
   lv_obj_set_pos(t, lbl_x, lbl_y);
 
   lv_obj_t *s = lv_label_create(cb.canvas);
   lv_label_set_text(s, sub);
   lv_obj_set_style_text_font(s, &lv_font_montserrat_8, 0);
-  lv_obj_set_style_text_color(s, lv_color_hex(accent_hex), 0);
+  lv_obj_set_style_text_color(s, lv_color_hex(0xE8D8BE), 0);
   lv_obj_set_style_text_letter_space(s, 1, 0);
   lv_obj_set_pos(s, lbl_x, lbl_y + 15);
 }
@@ -377,18 +402,18 @@ lv_obj_t *ui_watch_create() {
   s_scr = lv_obj_create(NULL);
   gad_style_screen(s_scr, COL_VOID_HEX);
 
-  // --- 1. Four Cohesive Horological Corner Spandrels (82px outer glass curve + 186px dial arc) ---
-  // Top-Left: CTRL (Champagne Brass)
-  create_corner_spandrel(0, 0, 0, "CTRL", "PANEL", 0xD4AF6A, SCR_CTRL, 36, 44);
+  // --- 1. Four Cohesive Apple x Teenage Engineering Soft-Feathered Gold & Burnt-Orange Corners ---
+  // Top-Left: CTRL (Warm Brushed Champagne Gold)
+  create_corner_spandrel(0, 0, 0, "CTRL", "PANEL", 0xC89646, SCR_CTRL, 38, 44);
 
-  // Top-Right: MUSIC (British Racing Green)
-  create_corner_spandrel(1, GAD_W - CORN_W, 0, "MUSIC", "AUDIO", 0x4F9B74, SCR_MUSIC, 68, 44);
+  // Top-Right: MUSIC (Teenage Engineering International Burnt Orange)
+  create_corner_spandrel(1, GAD_W - CORN_W, 0, "MUSIC", "AUDIO", 0xD95A1E, SCR_MUSIC, 66, 44);
 
-  // Bottom-Left: GEMINI (Chronograph Burnt Orange)
-  create_corner_spandrel(2, 0, GAD_H - CORN_H, "GEMINI", "LIVE AI", 0xE85D22, SCR_GEMINI, 34, 72);
+  // Bottom-Left: GEMINI (Teenage Engineering International Burnt Orange)
+  create_corner_spandrel(2, 0, GAD_H - CORN_H, "GEMINI", "LIVE AI", 0xD95A1E, SCR_GEMINI, 34, 72);
 
-  // Bottom-Right: CALC (Sapphire Steel Blue)
-  create_corner_spandrel(3, GAD_W - CORN_W, GAD_H - CORN_H, "CALC", "MATH", 0x5A82B8, SCR_CALC, 72, 72);
+  // Bottom-Right: CALC (Warm Brushed Champagne Gold)
+  create_corner_spandrel(3, GAD_W - CORN_W, GAD_H - CORN_H, "CALC", "MATH", 0xC89646, SCR_CALC, 72, 72);
 
   // --- 2. Centerpiece Full-Screen Round Analog Chronometer Dial ---
   s_dial_buf = (uint16_t *)heap_caps_malloc(DIAL_SIZE * DIAL_SIZE * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -462,14 +487,15 @@ lv_obj_t *ui_watch_create() {
     lv_obj_align(s_day_val_lbl, LV_ALIGN_CENTER, 0, 86);
   }
 
-  // --- 3. Top-Center Date & Chrono Pill (Gunmetal Titanium + Champagne Brass rim) ---
+  // --- 3. Top-Center Date & Chrono Pill (Warm Frosted Amber-Gold Glass) ---
   lv_obj_t *date_btn = lv_btn_create(s_scr);
   lv_obj_set_size(date_btn, 108, 38);
   lv_obj_align(date_btn, LV_ALIGN_TOP_MID, 0, 12);
   lv_obj_set_style_radius(date_btn, 19, 0);
-  lv_obj_set_style_bg_color(date_btn, lv_color_hex(0x191E28), 0);
-  lv_obj_set_style_border_color(date_btn, lv_color_hex(0xD4AF6A), 0);
+  lv_obj_set_style_bg_color(date_btn, lv_color_hex(0x282015), 0);
+  lv_obj_set_style_border_color(date_btn, lv_color_hex(0xC89646), 0);
   lv_obj_set_style_border_width(date_btn, 1, 0);
+  lv_obj_set_style_border_opa(date_btn, LV_OPA_60, 0);
   lv_obj_set_style_shadow_width(date_btn, 0, 0);
   lv_obj_set_style_translate_y(date_btn, 2, LV_STATE_PRESSED);
   lv_obj_clear_flag(date_btn, LV_OBJ_FLAG_SCROLLABLE);
