@@ -10,26 +10,12 @@
 #define SCREEN_CX (GAD_W / 2)
 #define SCREEN_CY (GAD_H / 2)
 
-// Sculpted right-angle triangle corner spandrel canvas dimensions
-#define CORN_W 154
-#define CORN_H 138
-
-struct CornerBtn {
-  lv_obj_t *canvas;
-  uint16_t *buf;
-  int x0;
-  int y0;
-  int corner_id; // 0=TL, 1=TR, 2=BL, 3=BR
-  uint32_t accent_hex;
-  ScreenId target;
-  bool pressed;
-};
-
 static lv_obj_t *s_scr = nullptr;
+static lv_obj_t *s_bg_canvas = nullptr;
+static uint16_t *s_bg_buf = nullptr;
+
 static lv_obj_t *s_dial_canvas = nullptr;
 static uint16_t *s_dial_buf = nullptr;
-
-static CornerBtn s_corners[4] = {};
 
 static lv_obj_t *s_date_lbl = nullptr;
 static lv_obj_t *s_chrono_dot = nullptr;
@@ -37,13 +23,46 @@ static lv_obj_t *s_batt_val_lbl = nullptr;
 static lv_obj_t *s_h24_val_lbl = nullptr;
 static lv_obj_t *s_day_val_lbl = nullptr;
 
+static int s_pressed_corner = -1; // -1 none, 0=TL, 1=TR, 2=BL, 3=BR
 static uint8_t s_last_sec = 255;
 static uint8_t s_last_day = 255;
+
+static const uint32_t CORNER_COLORS[4] = {
+  0xC89646, // 0 TL: CTRL   - Warm Champagne Gold
+  0xD95A1E, // 1 TR: MUSIC  - TE International Burnt Orange
+  0xD95A1E, // 2 BL: GEMINI - TE International Burnt Orange
+  0xC89646  // 3 BR: CALC   - Warm Champagne Gold
+};
+
+static const ScreenId CORNER_TARGETS[4] = {
+  SCR_CTRL, SCR_MUSIC, SCR_GEMINI, SCR_CALC
+};
 
 static inline void px_set(uint16_t *buf, int w, int h, int x, int y, uint16_t c) {
   if ((unsigned)x < (unsigned)w && (unsigned)y < (unsigned)h) {
     buf[y * w + x] = c;
   }
+}
+
+static inline float smoothstepf(float edge0, float edge1, float x) {
+  float t = constrain((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float sdf_smax(float a, float b, float k) {
+  float h = max(k - fabsf(a - b), 0.0f) / k;
+  return max(a, b) + h * h * k * 0.25f;
+}
+
+static inline uint16_t blend565(uint16_t bg, uint16_t fg, float a) {
+  if (a <= 0.0f) return bg;
+  if (a >= 1.0f) return fg;
+  uint8_t br = (bg >> 11) & 0x1F, bgc = (bg >> 5) & 0x3F, bb = bg & 0x1F;
+  uint8_t fr = (fg >> 11) & 0x1F, fgc = (fg >> 5) & 0x3F, fb = fg & 0x1F;
+  uint8_t r = (uint8_t)(br + (fr - br) * a);
+  uint8_t g = (uint8_t)(bgc + (fgc - bgc) * a);
+  uint8_t b = (uint8_t)(bb + (fb - bb) * a);
+  return (r << 11) | (g << 5) | b;
 }
 
 static void fill_circle(uint16_t *buf, int w, int h, int cx, int cy, int r, uint16_t c) {
@@ -93,36 +112,18 @@ static void draw_thick_line(uint16_t *buf, int w, int h, float x0, float y0, flo
   }
 }
 
-// Polynomial smooth-max for silky industrial fillets at every triangle tip & arc junction
-static inline float sdf_smax(float a, float b, float k) {
-  float h = max(k - fabsf(a - b), 0.0f) / k;
-  return max(a, b) + h * h * k * 0.25f;
-}
-
-static inline uint16_t blend565(uint16_t bg, uint16_t fg, float a) {
-  if (a <= 0.0f) return bg;
-  if (a >= 1.0f) return fg;
-  uint8_t br = (bg >> 11) & 0x1F, bgc = (bg >> 5) & 0x3F, bb = bg & 0x1F;
-  uint8_t fr = (fg >> 11) & 0x1F, fgc = (fg >> 5) & 0x3F, fb = fg & 0x1F;
-  uint8_t r = (uint8_t)(br + (fr - br) * a);
-  uint8_t g = (uint8_t)(bgc + (fgc - bgc) * a);
-  uint8_t b = (uint8_t)(bb + (fb - bb) * a);
-  return (r << 11) | (g << 5) | b;
-}
-
-// Signed distance (< 0 inside) for a smoothly filleted right-angle spandrel
-// molded to BOTH the physical 2.06" AMOLED corner curvature (bezel_r=82) AND the central dial (R=186)
+// Signed distance (< 0 inside) for each of the 4 corner spandrels on the unified 410x502 canvas
 static float corner_spandrel_sdf(int sx, int sy, int cid) {
   float mx = (cid == 1 || cid == 3) ? (float)(GAD_W - 1 - sx) : (float)sx;
   float my = (cid == 2 || cid == 3) ? (float)(GAD_H - 1 - sy) : (float)sy;
 
-  const float margin = 8.0f;
+  const float margin = 6.0f;
   const float bezel_r = 82.0f;
-  const float dial_moat_r = 186.0f;
-  const float x_cut = (cid == 0 || cid == 1) ? 148.0f : 162.0f;
-  const float y_cut = 142.0f;
+  const float dial_moat_r = 183.0f;
+  const float x_cut = (cid == 0 || cid == 1) ? 148.0f : 196.0f;
+  const float y_cut = 165.0f;
 
-  // 1. Curved outer bezel boundary matching the physical 2.06" AMOLED glass radius
+  // 1. Physical 2.06" AMOLED curved corner boundary
   float d_left = margin - mx;
   float d_top  = margin - my;
   float d_outer = max(d_left, d_top);
@@ -132,103 +133,121 @@ static float corner_spandrel_sdf(int sx, int sy, int cid) {
     d_outer = sqrtf(dx * dx + dy * dy) - bezel_r;
   }
 
-  // 2. Concave circular hypotenuse concentric with the central dial
+  // 2. Concave circular arc hugging the central dial
   float dcx = (float)sx - (float)SCREEN_CX;
   float dcy = (float)sy - (float)SCREEN_CY;
   float d_dial = dial_moat_r - sqrtf(dcx * dcx + dcy * dcy);
 
-  // 3. Smoothly filleted leg terminations
+  // 3. Smoothly filleted leg cuts
   float d_right = mx - x_cut;
   float d_bot   = my - y_cut;
 
-  float d_box = sdf_smax(d_outer, sdf_smax(d_right, d_bot, 16.0f), 16.0f);
-  return sdf_smax(d_box, d_dial, 16.0f);
+  float d_box = sdf_smax(d_outer, sdf_smax(d_right, d_bot, 24.0f), 20.0f);
+  return sdf_smax(d_box, d_dial, 18.0f);
 }
 
-static inline float smoothstepf(float edge0, float edge1, float x) {
-  float t = constrain((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
-  return t * t * (3.0f - 2.0f * t);
-}
+// Renders the ENTIRE 410x502 seamless Apple x TE ambient chassis + 4 luminous gold/orange corners
+// Zero rectangular canvas seams, zero awkward black spots!
+static void render_unified_background() {
+  if (!s_bg_buf) return;
 
-static void render_corner_spandrel(CornerBtn &cb) {
-  if (!cb.buf) return;
+  const uint16_t col_void = rgb888_to_565(0x0E0D0C);
+  const uint16_t col_halo = rgb888_to_565(0x2A1F14); // Warm bronze ambient dial halo
+  const uint16_t col_press_hi = rgb888_to_565(0xFFF3DC);
 
-  const uint16_t bg_void = C565_VOID;
+  for (int sy = 0; sy < GAD_H; sy++) {
+    float dcy = (float)sy - (float)SCREEN_CY;
+    for (int sx = 0; sx < GAD_W; sx++) {
+      float dcx = (float)sx - (float)SCREEN_CX;
+      float r2 = dcx * dcx + dcy * dcy;
 
-  // Apple x Teenage Engineering warm metallic gold & international burnt-orange palette
-  // accent_hex carries the button's signature warm core color (gold or burnt orange)
-  uint8_t ar = (cb.accent_hex >> 16) & 0xFF;
-  uint8_t ag = (cb.accent_hex >> 8) & 0xFF;
-  uint8_t ab = cb.accent_hex & 0xFF;
-
-  // Deep warm shadow tone for vertical metallic sheen
-  uint16_t core_hi = rgb888_to_565(cb.accent_hex);
-  uint16_t core_lo = rgb888_to_565(((uint32_t)(ar * 55 / 100) << 16) |
-                                   ((uint32_t)(ag * 50 / 100) << 8) |
-                                   (ab * 45 / 100));
-  uint16_t press_hi = rgb888_to_565(0xFFF3DC);
-
-  for (int ly = 0; ly < CORN_H; ly++) {
-    int sy = cb.y0 + ly;
-    // Soft metallic sheen gradient across the button face
-    float grad_t = (float)ly / (float)(CORN_H - 1);
-    if (cb.corner_id >= 2) grad_t = 1.0f - grad_t; // light source toward dial center
-    uint16_t body_col = blend565(core_hi, core_lo, grad_t * 0.65f);
-    if (cb.pressed) body_col = blend565(body_col, press_hi, 0.45f);
-
-    for (int lx = 0; lx < CORN_W; lx++) {
-      int sx = cb.x0 + lx;
-      float d = corner_spandrel_sdf(sx, sy, cb.corner_id);
-
-      // Soft 16px Gaussian-like Hermite blur feathering seamlessly into the OLED void background
-      // d <= -14: full luminous warm gold/orange core
-      // d in (-14 .. +6): silky blurred glow dissolving into #0C0B0A
-      if (d >= 6.0f) {
-        cb.buf[ly * CORN_W + lx] = bg_void;
-      } else {
-        float feather = 1.0f - smoothstepf(-14.0f, 6.0f, d);
-        // Subtle specular frosted-glass rim highlight near the concave dial arc
-        float dcx = (float)sx - (float)SCREEN_CX;
-        float dcy = (float)sy - (float)SCREEN_CY;
-        float dial_dist = sqrtf(dcx * dcx + dcy * dcy);
-        float arc_sheen = (dial_dist < 198.0f && d < 0.0f && d > -10.0f) ? 0.25f : 0.0f;
-
-        uint16_t lit_col = blend565(body_col, press_hi, arc_sheen);
-        // Soft ambient halo intensity curve so it feels backlit & organic
-        float glow_alpha = feather * (cb.pressed ? 0.96f : 0.78f);
-        cb.buf[ly * CORN_W + lx] = blend565(bg_void, lit_col, glow_alpha);
+      // Skip pixels strictly inside the opaque circular dial (r < 174) for speed
+      if (r2 < 174.0f * 174.0f) {
+        s_bg_buf[sy * GAD_W + sx] = col_void;
+        continue;
       }
+
+      float dist = sqrtf(r2);
+
+      // 1. Continuous warm bronze ambient halo radiating smoothly around the entire dial
+      float halo_t = 1.0f - smoothstepf(176.0f, 265.0f, dist);
+      uint16_t px = blend565(col_void, col_halo, halo_t * 0.72f);
+
+      // 2. Determine which quadrant's corner spandrel governs this pixel
+      int cid = (sx >= SCREEN_CX ? 1 : 0) + (sy >= SCREEN_CY ? 2 : 0);
+      float d = corner_spandrel_sdf(sx, sy, cid);
+
+      // Generous 32px smooth blur feathering into the warm ambient halo (no harsh edges!)
+      if (d < 22.0f) {
+        bool pressed = (cid == s_pressed_corner);
+        uint32_t hex = CORNER_COLORS[cid];
+        uint8_t ar = (hex >> 16) & 0xFF;
+        uint8_t ag = (hex >> 8) & 0xFF;
+        uint8_t ab = hex & 0xFF;
+
+        uint16_t core_hi = rgb888_to_565(hex);
+        uint16_t core_lo = rgb888_to_565(((uint32_t)(ar * 58 / 100) << 16) |
+                                         ((uint32_t)(ag * 52 / 100) << 8) |
+                                         (ab * 46 / 100));
+
+        float grad = smoothstepf(178.0f, 285.0f, dist);
+        uint16_t body = blend565(core_hi, core_lo, grad * 0.6f);
+        if (pressed) body = blend565(body, col_press_hi, 0.42f);
+
+        // Smooth inner core + soft ambient outer feather
+        float core_w = 1.0f - smoothstepf(-12.0f, 8.0f, d);
+        float aura_w = (1.0f - smoothstepf(-6.0f, 22.0f, d)) * 0.30f;
+        float alpha = constrain(core_w * (pressed ? 0.96f : 0.80f) + aura_w * (1.0f - core_w), 0.0f, 1.0f);
+
+        // Subtle satin frosted highlight along the concave dial arc
+        float arc_sheen = (dist < 196.0f && d < 2.0f && d > -10.0f) ? 0.22f : 0.0f;
+        uint16_t lit = blend565(body, col_press_hi, arc_sheen);
+
+        px = blend565(px, lit, alpha);
+      }
+
+      s_bg_buf[sy * GAD_W + sx] = px;
     }
   }
 
-  lv_obj_invalidate(cb.canvas);
+  lv_obj_invalidate(s_bg_canvas);
 }
 
-static void corner_event_cb(lv_event_t *e) {
-  CornerBtn *cb = (CornerBtn *)lv_event_get_user_data(e);
+static int hit_test_corner(int x, int y) {
+  float dx = (float)x - (float)SCREEN_CX;
+  float dy = (float)y - (float)SCREEN_CY;
+  // Ignore taps inside the circular dial
+  if (dx * dx + dy * dy < 176.0f * 176.0f) return -1;
+  // Ignore top-center Chrono pill area
+  if (y < 60 && x > 142 && x < 268) return -1;
+  return (x >= SCREEN_CX ? 1 : 0) + (y >= SCREEN_CY ? 2 : 0);
+}
+
+static void bg_touch_cb(lv_event_t *e) {
   lv_event_code_t code = lv_event_get_code(e);
+  lv_indev_t *indev = lv_indev_active();
+  lv_point_t pt = { SCREEN_CX, SCREEN_CY };
+  if (indev) lv_indev_get_point(indev, &pt);
 
   if (code == LV_EVENT_PRESSED) {
-    cb->pressed = true;
-    render_corner_spandrel(*cb);
+    int cid = hit_test_corner(pt.x, pt.y);
+    if (cid != s_pressed_corner) {
+      s_pressed_corner = cid;
+      render_unified_background();
+    }
   } else if (code == LV_EVENT_PRESS_LOST || code == LV_EVENT_RELEASED) {
-    if (cb->pressed) {
-      cb->pressed = false;
-      render_corner_spandrel(*cb);
+    if (s_pressed_corner != -1) {
+      s_pressed_corner = -1;
+      render_unified_background();
     }
   } else if (code == LV_EVENT_CLICKED) {
-    cb->pressed = false;
-    render_corner_spandrel(*cb);
-    // Verify the click landed inside the triangle (not the dead dial-moat corner)
-    lv_indev_t *indev = lv_indev_active();
-    if (indev) {
-      lv_point_t pt;
-      lv_indev_get_point(indev, &pt);
-      if (corner_spandrel_sdf(pt.x, pt.y, cb->corner_id) <= 10.0f) {
-        gadigaram_open_submenu(cb->target);
-      }
-    } else {
-      gadigaram_open_submenu(cb->target);
+    int cid = hit_test_corner(pt.x, pt.y);
+    if (s_pressed_corner != -1) {
+      s_pressed_corner = -1;
+      render_unified_background();
+    }
+    if (cid >= 0 && cid < 4) {
+      gadigaram_open_submenu(CORNER_TARGETS[cid]);
     }
   }
 }
@@ -260,8 +279,6 @@ static void draw_subdial(uint16_t *buf, int cx, int cy, int r, int num_ticks, fl
 static void render_analog_dial(const GadTime &t, int batt_pct) {
   if (!s_dial_buf) return;
 
-  // Luxury Horological Palette: Midnight Enamel Sunburst, Champagne Brass, Super-LumiNova Cream,
-  // British Racing Green, Sapphire Steel, and Chronograph Burnt Orange
   const uint16_t col_midnight  = rgb888_to_565(0x141820);
   const uint16_t col_sunburst  = rgb888_to_565(0x1D2330);
   const uint16_t col_chapter   = rgb888_to_565(0x0E1117);
@@ -274,7 +291,6 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
 
   for (int i = 0; i < DIAL_SIZE * DIAL_SIZE; i++) s_dial_buf[i] = C565_VOID;
 
-  // Outer machined champagne-brass bezel, dark chapter ring, & radial midnight enamel dial plate
   fill_circle(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 175, col_chapter);
   fill_circle(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 146, col_midnight);
   fill_circle(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 96, col_sunburst);
@@ -282,7 +298,6 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
   draw_circle_ring(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 173, 2, col_brass_dim);
   draw_circle_ring(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 145, 1, rgb888_to_565(0x2B3242));
 
-  // 60 precision radial tick marks on dark chapter ring
   for (int i = 0; i < 60; i++) {
     float a = (i * 6.0f - 90.0f) * 0.01745329f;
     bool is_cardinal = (i % 15 == 0);
@@ -297,22 +312,21 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
                     hw, tc);
   }
 
-  // Three horological sub-registers with distinct luxury watch accent colors:
-  // Left (9 o'clock): Battery reserve gauge (British Racing Green -> Chrono Orange under 20%)
+  // Left (9 o'clock): BATT
   float batt_ang = ((batt_pct / 100.0f) * 300.0f - 240.0f) * 0.01745329f;
   draw_subdial(s_dial_buf, DIAL_CX - 68, DIAL_CY + 6, 36, 12, batt_ang,
                batt_pct <= 20 ? col_chrono_or : col_racing_gr,
                batt_pct <= 20 ? col_chrono_or : rgb888_to_565(0x3B6E54));
 
-  // Right (3 o'clock): 24-hour register (Sapphire Steel Blue)
+  // Right (3 o'clock): 24H
   float h24_ang = (((t.hour + t.minute / 60.0f) / 24.0f) * 360.0f - 90.0f) * 0.01745329f;
   draw_subdial(s_dial_buf, DIAL_CX + 68, DIAL_CY + 6, 36, 12, h24_ang, col_steel, rgb888_to_565(0x3B567A));
 
-  // Bottom (6 o'clock): Day-of-Week register (Chronograph Burnt Orange)
+  // Bottom (6 o'clock): DAY OF WEEK
   float day_ang = ((t.weekday % 7) * (360.0f / 7.0f) - 90.0f) * 0.01745329f;
   draw_subdial(s_dial_buf, DIAL_CX, DIAL_CY + 74, 34, 7, day_ang, col_chrono_or, col_brass_dim);
 
-  // Main Hour Hand (brushed champagne brass with lume center fill)
+  // Main Hour Hand
   float hour_ang = (((t.hour % 12) + t.minute / 60.0f) * 30.0f - 90.0f) * 0.01745329f;
   draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
                   DIAL_CX - cosf(hour_ang) * 16.0f, DIAL_CY - sinf(hour_ang) * 16.0f,
@@ -323,7 +337,7 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
                   DIAL_CX + cosf(hour_ang) * 72.0f, DIAL_CY + sinf(hour_ang) * 72.0f,
                   1.3f, col_lume);
 
-  // Main Minute Hand (sleek Super-LumiNova cream with dark spine)
+  // Main Minute Hand
   float min_ang = ((t.minute + t.second / 60.0f) * 6.0f - 90.0f) * 0.01745329f;
   draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
                   DIAL_CX - cosf(min_ang) * 20.0f, DIAL_CY - sinf(min_ang) * 20.0f,
@@ -334,14 +348,14 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
                   DIAL_CX + cosf(min_ang) * 110.0f, DIAL_CY + sinf(min_ang) * 110.0f,
                   0.8f, col_midnight);
 
-  // Razor-thin Chronograph Burnt-Orange Sweep Second Hand
+  // Sweep Second Hand
   float sec_ang = (t.second * 6.0f - 90.0f) * 0.01745329f;
   draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
                   DIAL_CX - cosf(sec_ang) * 26.0f, DIAL_CY - sinf(sec_ang) * 26.0f,
                   DIAL_CX + cosf(sec_ang) * 146.0f, DIAL_CY + sinf(sec_ang) * 146.0f,
                   1.0f, col_chrono_or);
 
-  // Center champagne-brass pinion cap
+  // Center pinion cap
   fill_circle(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 8, col_brass);
   fill_circle(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 3, col_midnight);
 
@@ -352,80 +366,61 @@ static void chrono_pill_cb(lv_event_t *) {
   gadigaram_open_submenu(SCR_CHRONO);
 }
 
-static void create_corner_spandrel(int idx, int x0, int y0, const char *title, const char *sub,
-                                   uint32_t accent_hex, ScreenId target,
-                                   int lbl_x, int lbl_y) {
-  CornerBtn &cb = s_corners[idx];
-  cb.x0 = x0;
-  cb.y0 = y0;
-  cb.corner_id = idx;
-  cb.accent_hex = accent_hex;
-  cb.target = target;
-  cb.pressed = false;
-  cb.buf = (uint16_t *)heap_caps_malloc(CORN_W * CORN_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-  if (!cb.buf) return;
-
-  cb.canvas = lv_canvas_create(s_scr);
-  lv_canvas_set_buffer(cb.canvas, cb.buf, CORN_W, CORN_H, LV_COLOR_FORMAT_RGB565);
-  lv_obj_set_pos(cb.canvas, x0, y0);
-  lv_obj_add_flag(cb.canvas, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_add_event_cb(cb.canvas, corner_event_cb, LV_EVENT_ALL, &cb);
-
-  render_corner_spandrel(cb);
-
-  // Crisp high-contrast Apple x TE typography nestled in the luminous warm core
-  lv_obj_t *dot = lv_obj_create(cb.canvas);
+static void place_corner_label(int x, int y, const char *title, const char *sub) {
+  lv_obj_t *dot = lv_obj_create(s_bg_canvas);
   lv_obj_set_size(dot, 5, 5);
   lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_bg_color(dot, lv_color_hex(0xFFF6E6), 0);
   lv_obj_set_style_border_width(dot, 0, 0);
   lv_obj_clear_flag(dot, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-  lv_obj_set_pos(dot, lbl_x + 20, lbl_y - 10);
+  lv_obj_set_pos(dot, x + 20, y - 10);
 
-  lv_obj_t *t = lv_label_create(cb.canvas);
+  lv_obj_t *t = lv_label_create(s_bg_canvas);
   lv_label_set_text(t, title);
   lv_obj_set_style_text_font(t, &lv_font_montserrat_12, 0);
   lv_obj_set_style_text_color(t, lv_color_hex(0xFFF8EC), 0);
   lv_obj_set_style_text_letter_space(t, 1, 0);
-  lv_obj_set_pos(t, lbl_x, lbl_y);
+  lv_obj_set_pos(t, x, y);
 
-  lv_obj_t *s = lv_label_create(cb.canvas);
+  lv_obj_t *s = lv_label_create(s_bg_canvas);
   lv_label_set_text(s, sub);
   lv_obj_set_style_text_font(s, &lv_font_montserrat_8, 0);
-  lv_obj_set_style_text_color(s, lv_color_hex(0xE8D8BE), 0);
+  lv_obj_set_style_text_color(s, lv_color_hex(0xEFE0C6), 0);
   lv_obj_set_style_text_letter_space(s, 1, 0);
-  lv_obj_set_pos(s, lbl_x, lbl_y + 15);
+  lv_obj_set_pos(s, x, y + 15);
 }
 
 lv_obj_t *ui_watch_create() {
   s_scr = lv_obj_create(NULL);
   gad_style_screen(s_scr, COL_VOID_HEX);
 
-  // --- 1. Four Cohesive Apple x Teenage Engineering Soft-Feathered Gold & Burnt-Orange Corners ---
-  // Top-Left: CTRL (Warm Brushed Champagne Gold)
-  create_corner_spandrel(0, 0, 0, "CTRL", "PANEL", 0xC89646, SCR_CTRL, 38, 44);
+  // --- 1. Unified Full-Screen 410x502 Seamless Ambient + Corner Canvas ---
+  s_bg_buf = (uint16_t *)heap_caps_malloc(GAD_W * GAD_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (s_bg_buf) {
+    s_bg_canvas = lv_canvas_create(s_scr);
+    lv_canvas_set_buffer(s_bg_canvas, s_bg_buf, GAD_W, GAD_H, LV_COLOR_FORMAT_RGB565);
+    lv_obj_set_pos(s_bg_canvas, 0, 0);
+    lv_obj_add_flag(s_bg_canvas, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_bg_canvas, bg_touch_cb, LV_EVENT_ALL, NULL);
 
-  // Top-Right: MUSIC (Teenage Engineering International Burnt Orange)
-  create_corner_spandrel(1, GAD_W - CORN_W, 0, "MUSIC", "AUDIO", 0xD95A1E, SCR_MUSIC, 66, 44);
+    render_unified_background();
 
-  // Bottom-Left: GEMINI (Teenage Engineering International Burnt Orange)
-  create_corner_spandrel(2, 0, GAD_H - CORN_H, "GEMINI", "LIVE AI", 0xD95A1E, SCR_GEMINI, 34, 72);
+    // Place crisp typography inside the luminous warm core of all 4 corners
+    place_corner_label(40, 46, "CTRL", "PANEL");
+    place_corner_label(GAD_W - 92, 46, "MUSIC", "AUDIO");
+    place_corner_label(36, GAD_H - 68, "GEMINI", "LIVE AI");
+    place_corner_label(GAD_W - 88, GAD_H - 68, "CALC", "MATH");
+  }
 
-  // Bottom-Right: CALC (Warm Brushed Champagne Gold)
-  create_corner_spandrel(3, GAD_W - CORN_W, GAD_H - CORN_H, "CALC", "MATH", 0xC89646, SCR_CALC, 72, 72);
-
-  // --- 2. Centerpiece Full-Screen Round Analog Chronometer Dial ---
+  // --- 2. Centerpiece Circular Analog Chronometer Dial ---
   s_dial_buf = (uint16_t *)heap_caps_malloc(DIAL_SIZE * DIAL_SIZE * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (s_dial_buf) {
     s_dial_canvas = lv_canvas_create(s_scr);
     lv_canvas_set_buffer(s_dial_canvas, s_dial_buf, DIAL_SIZE, DIAL_SIZE, LV_COLOR_FORMAT_RGB565);
     lv_obj_set_pos(s_dial_canvas, (GAD_W - DIAL_SIZE) / 2, (GAD_H - DIAL_SIZE) / 2);
-    // Clip dial canvas to a true circle so its square bounding box never covers the corner buttons!
     lv_obj_set_style_radius(s_dial_canvas, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_clip_corner(s_dial_canvas, true, 0);
 
-    // Crisp cardinal numerals (12, 3, 6, 9)
     const char *nums[4] = { "12", "3", "6", "9" };
     const lv_align_t algn[4] = { LV_ALIGN_TOP_MID, LV_ALIGN_RIGHT_MID, LV_ALIGN_BOTTOM_MID, LV_ALIGN_LEFT_MID };
     const int ox[4] = { 0, -28, 0, 28 };
@@ -438,7 +433,6 @@ lv_obj_t *ui_watch_create() {
       lv_obj_align(n, algn[i], ox[i], oy[i]);
     }
 
-    // Horological branding at 12 o'clock
     lv_obj_t *dial_tag = lv_label_create(s_dial_canvas);
     lv_label_set_text(dial_tag, "GADIGARAM");
     lv_obj_set_style_text_font(dial_tag, &lv_font_montserrat_12, 0);
@@ -446,8 +440,7 @@ lv_obj_t *ui_watch_create() {
     lv_obj_set_style_text_letter_space(dial_tag, 2, 0);
     lv_obj_align(dial_tag, LV_ALIGN_TOP_MID, 0, 56);
 
-    // --- READABLE SUB-DIAL LABELS & LIVE VALUES ---
-    // Left sub-dial: BATT
+    // Sub-dial labels & live values
     lv_obj_t *b_tag = lv_label_create(s_dial_canvas);
     lv_label_set_text(b_tag, "BATT");
     lv_obj_set_style_text_font(b_tag, &lv_font_montserrat_10, 0);
@@ -460,7 +453,6 @@ lv_obj_t *ui_watch_create() {
     lv_obj_set_style_text_color(s_batt_val_lbl, LV_COL_CHALK, 0);
     lv_obj_set_pos(s_batt_val_lbl, DIAL_CX - 82, DIAL_CY + 17);
 
-    // Right sub-dial: 24H
     lv_obj_t *h_tag = lv_label_create(s_dial_canvas);
     lv_label_set_text(h_tag, "24H");
     lv_obj_set_style_text_font(h_tag, &lv_font_montserrat_10, 0);
@@ -468,12 +460,11 @@ lv_obj_t *ui_watch_create() {
     lv_obj_set_pos(h_tag, DIAL_CX + 56, DIAL_CY - 45);
 
     s_h24_val_lbl = lv_label_create(s_dial_canvas);
-    lv_label_set_text(s_h24_val_lbl, "11H");
+    lv_label_set_text(s_h24_val_lbl, "12H");
     lv_obj_set_style_text_font(s_h24_val_lbl, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(s_h24_val_lbl, LV_COL_CHALK, 0);
     lv_obj_set_pos(s_h24_val_lbl, DIAL_CX + 54, DIAL_CY + 17);
 
-    // Bottom sub-dial: DAY OF WEEK (replaces seconds sub-dial)
     lv_obj_t *d_tag = lv_label_create(s_dial_canvas);
     lv_label_set_text(d_tag, "DAY");
     lv_obj_set_style_text_font(d_tag, &lv_font_montserrat_10, 0);
@@ -487,7 +478,7 @@ lv_obj_t *ui_watch_create() {
     lv_obj_align(s_day_val_lbl, LV_ALIGN_CENTER, 0, 86);
   }
 
-  // --- 3. Top-Center Date & Chrono Pill (Warm Frosted Amber-Gold Glass) ---
+  // --- 3. Top-Center Date & Chrono Pill ---
   lv_obj_t *date_btn = lv_btn_create(s_scr);
   lv_obj_set_size(date_btn, 108, 38);
   lv_obj_align(date_btn, LV_ALIGN_TOP_MID, 0, 12);
@@ -535,7 +526,6 @@ void ui_watch_update(const GadTime &t, const GadPowerInfo &pwr) {
     s_last_day = t.day;
     char dbuf[16];
     int m = constrain((int)t.month, 1, 12) - 1;
-    // Top pill shows date ONLY (day of week is on the 6 o'clock sub-dial!)
     snprintf(dbuf, sizeof(dbuf), "%02u %s", t.day, MONTHS[m]);
     lv_label_set_text(s_date_lbl, dbuf);
     lv_label_set_text(s_day_val_lbl, DAYS[t.weekday % 7]);
