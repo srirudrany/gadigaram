@@ -378,6 +378,9 @@ lv_obj_t *ui_watch_create() {
     s_dial_canvas = lv_canvas_create(s_scr);
     lv_canvas_set_buffer(s_dial_canvas, s_dial_buf, DIAL_SIZE, DIAL_SIZE, LV_COLOR_FORMAT_RGB565);
     lv_obj_set_pos(s_dial_canvas, (GAD_W - DIAL_SIZE) / 2, (GAD_H - DIAL_SIZE) / 2);
+    // Clip dial canvas to a true circle so its square bounding box never covers the corner buttons!
+    lv_obj_set_style_radius(s_dial_canvas, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(s_dial_canvas, true, 0);
 
     // Crisp cardinal numerals (12, 3, 6, 9)
     const char *nums[4] = { "12", "3", "6", "9" };
