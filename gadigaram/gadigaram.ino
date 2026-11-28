@@ -109,7 +109,10 @@ void setup() {
   s_submenu_unlocked = false;
   s_cur_screen = SCR_WATCH;
   lv_screen_load(s_screens[SCR_WATCH]);
+  lv_timer_handler();
+  hw_flush_display();
   hw_reset_inactivity();
+  Serial.println("[OS] Gadigaram UI ready");
 }
 
 void loop() {
