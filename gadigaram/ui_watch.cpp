@@ -36,6 +36,29 @@ static lv_obj_t *s_corner_subs[4] = { nullptr };
 static int s_pressed_corner = -1; // -1 none, 0=TL, 1=TR, 2=BL, 3=BR
 static uint8_t s_last_sec = 255;
 static uint8_t s_last_day = 255;
+static uint32_t s_sec_anchor_ms = 0;
+static uint32_t s_last_draw_ms = 0;
+static uint32_t s_wake_anim_start_ms = 0;
+static bool s_wake_anim_active = false;
+
+void ui_watch_trigger_wake_anim() {
+  s_wake_anim_start_ms = millis();
+  s_wake_anim_active = true;
+  if (s_dial_canvas) {
+    lv_obj_set_style_transform_pivot_x(s_dial_canvas, DIAL_CX, 0);
+    lv_obj_set_style_transform_pivot_y(s_dial_canvas, DIAL_CY, 0);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_dial_canvas);
+    lv_anim_set_values(&a, 244, 256); // Subtle Apple Watch wake scale-in (95% -> 100%)
+    lv_anim_set_duration(&a, 260);
+    lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
+    lv_anim_set_exec_cb(&a, [](void *var, int32_t v) {
+      lv_obj_set_style_transform_scale((lv_obj_t *)var, v, 0);
+    });
+    lv_anim_start(&a);
+  }
+}
 
 static const ScreenId CORNER_TARGETS[4] = {
   SCR_CTRL, SCR_MUSIC, SCR_GEMINI, SCR_CALC
@@ -250,8 +273,9 @@ static void draw_vintage_subdial(uint16_t *buf, int cx, int cy, int r, int num_t
   fill_circle(buf, DIAL_SIZE, DIAL_SIZE, cx, cy, 1, col_ink);
 }
 
-// Timeless engraved mechanical chronometer dial (aged parchment + deep ink, matching reference image)
-static void render_analog_dial(const GadTime &t, int batt_pct) {
+// Timeless engraved mechanical chronometer dial with 20 FPS Swiss Spring-Drive sweep
+// and subtle rotating inner escapement ring + Apple spring-overshoot wake choreography
+static void render_analog_dial(const GadTime &t, float frac_sec, int batt_pct) {
   if (!s_dial_buf) return;
 
   const uint16_t col_ink      = rgb888_to_565(VINT_INK_HEX);
@@ -270,6 +294,18 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
   draw_circle_ring(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 142, 1, col_patina);
   draw_circle_ring(s_dial_buf, DIAL_SIZE, DIAL_SIZE, DIAL_CX, DIAL_CY, 108, 1, rgb888_to_565(0x3A352C));
 
+  // Subtle live rotating engraved inner gear/escapement ticks (moves smoothly with seconds)
+  float smooth_sec = (float)t.second + frac_sec;
+  float gear_phase = smooth_sec * 0.10472f; // 1 rev per minute
+  const uint16_t col_gear = rgb888_to_565(0x4A4337);
+  for (int i = 0; i < 24; i++) {
+    float ga = gear_phase + (i * 15.0f) * 0.01745329f;
+    draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
+                    DIAL_CX + cosf(ga) * 103.0f, DIAL_CY + sinf(ga) * 103.0f,
+                    DIAL_CX + cosf(ga) * 108.0f, DIAL_CY + sinf(ga) * 108.0f,
+                    0, col_gear);
+  }
+
   // 60 fine engraved ticks on the outer ink chapter ring
   for (int i = 0; i < 60; i++) {
     float a = (i * 6.0f - 90.0f) * 0.01745329f;
@@ -285,21 +321,31 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
                     hw, tc);
   }
 
+  // Spring-overshoot wake choreography (hands glide & settle smoothly on wake!)
+  float wake_offset_rad = 0.0f;
+  if (s_wake_anim_active) {
+    uint32_t dt = millis() - s_wake_anim_start_ms;
+    if (dt >= 380) {
+      s_wake_anim_active = false;
+    } else {
+      float p = (float)dt / 380.0f;
+      // Damped harmonic spring settling to 0
+      wake_offset_rad = expf(-5.5f * p) * cosf(p * 7.5f) * 0.32f;
+    }
+  }
+
   // Three classic recessed monochrome mechanical sub-dials:
-  // Left (9 o'clock): BATT
-  float batt_ang = ((batt_pct / 100.0f) * 300.0f - 240.0f) * 0.01745329f;
+  float batt_ang = ((batt_pct / 100.0f) * 300.0f - 240.0f) * 0.01745329f - wake_offset_rad;
   draw_vintage_subdial(s_dial_buf, DIAL_CX - 66, DIAL_CY + 6, 36, 12, batt_ang);
 
-  // Right (3 o'clock): 24H
-  float h24_ang = (((t.hour + t.minute / 60.0f) / 24.0f) * 360.0f - 90.0f) * 0.01745329f;
+  float h24_ang = (((t.hour + t.minute / 60.0f) / 24.0f) * 360.0f - 90.0f) * 0.01745329f - wake_offset_rad;
   draw_vintage_subdial(s_dial_buf, DIAL_CX + 66, DIAL_CY + 6, 36, 12, h24_ang);
 
-  // Bottom (6 o'clock): DAY OF WEEK (7 ticks SUN..SAT)
-  float day_ang = ((t.weekday % 7) * (360.0f / 7.0f) - 90.0f) * 0.01745329f;
+  float day_ang = ((t.weekday % 7) * (360.0f / 7.0f) - 90.0f) * 0.01745329f - wake_offset_rad;
   draw_vintage_subdial(s_dial_buf, DIAL_CX, DIAL_CY + 72, 34, 7, day_ang);
 
-  // Classic Vintage Skeletonized Cathedral/Baton Hour Hand (aged bone with ink channel)
-  float hour_ang = (((t.hour % 12) + t.minute / 60.0f) * 30.0f - 90.0f) * 0.01745329f;
+  // Classic Vintage Skeletonized Hour Hand
+  float hour_ang = (((t.hour % 12) + t.minute / 60.0f) * 30.0f - 90.0f) * 0.01745329f - wake_offset_rad * 0.5f;
   draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
                   DIAL_CX - cosf(hour_ang) * 16.0f, DIAL_CY - sinf(hour_ang) * 16.0f,
                   DIAL_CX + cosf(hour_ang) * 86.0f, DIAL_CY + sinf(hour_ang) * 86.0f,
@@ -310,7 +356,7 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
                   1.5f, col_ink);
 
   // Classic Vintage Tapered Minute Hand
-  float min_ang = ((t.minute + t.second / 60.0f) * 6.0f - 90.0f) * 0.01745329f;
+  float min_ang = ((t.minute + smooth_sec / 60.0f) * 6.0f - 90.0f) * 0.01745329f - wake_offset_rad * 0.8f;
   draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
                   DIAL_CX - cosf(min_ang) * 20.0f, DIAL_CY - sinf(min_ang) * 20.0f,
                   DIAL_CX + cosf(min_ang) * 126.0f, DIAL_CY + sinf(min_ang) * 126.0f,
@@ -320,8 +366,8 @@ static void render_analog_dial(const GadTime &t, int batt_pct) {
                   DIAL_CX + cosf(min_ang) * 108.0f, DIAL_CY + sinf(min_ang) * 108.0f,
                   1.0f, col_ink);
 
-  // Needle-thin Antique Sweep Second Hand with counterweight ring
-  float sec_ang = (t.second * 6.0f - 90.0f) * 0.01745329f;
+  // Silky 20 FPS Spring-Drive Sweep Second Hand
+  float sec_ang = (smooth_sec * 6.0f - 90.0f) * 0.01745329f - wake_offset_rad * 1.4f;
   draw_thick_line(s_dial_buf, DIAL_SIZE, DIAL_SIZE,
                   DIAL_CX - cosf(sec_ang) * 28.0f, DIAL_CY - sinf(sec_ang) * 28.0f,
                   DIAL_CX + cosf(sec_ang) * 144.0f, DIAL_CY + sinf(sec_ang) * 144.0f,
@@ -489,6 +535,8 @@ void ui_watch_update(const GadTime &t, const GadPowerInfo &pwr) {
   static const char *MONTHS[12] = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                                     "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
 
+  uint32_t now = millis();
+
   if (t.day != s_last_day) {
     s_last_day = t.day;
     char dbuf[16];
@@ -498,9 +546,10 @@ void ui_watch_update(const GadTime &t, const GadPowerInfo &pwr) {
     lv_label_set_text(s_day_val_lbl, DAYS[t.weekday % 7]);
   }
 
+  // Anchor sub-second phase on every RTC second transition
   if (t.second != s_last_sec) {
     s_last_sec = t.second;
-    render_analog_dial(t, pwr.battery_percent);
+    s_sec_anchor_ms = now;
 
     char buf[12];
     snprintf(buf, sizeof(buf), "%d%%", pwr.battery_percent);
@@ -510,9 +559,18 @@ void ui_watch_update(const GadTime &t, const GadPowerInfo &pwr) {
     lv_label_set_text(s_h24_val_lbl, buf);
 
     lv_label_set_text(s_day_val_lbl, DAYS[t.weekday % 7]);
+  }
+
+  // Smooth 20 FPS mechanical Spring-Drive sweep & breathing active chrono dot
+  if (now - s_last_draw_ms >= 50) {
+    s_last_draw_ms = now;
+    float frac = min(0.99f, (float)(now - s_sec_anchor_ms) / 1000.0f);
+    render_analog_dial(t, frac, pwr.battery_percent);
 
     if (chrono_has_active_timer_or_alarm()) {
       lv_obj_clear_flag(s_chrono_dot, LV_OBJ_FLAG_HIDDEN);
+      uint8_t opa = (uint8_t)(120 + 135 * (0.5f + 0.5f * sinf(now * 0.005f)));
+      lv_obj_set_style_bg_opa(s_chrono_dot, opa, 0);
     } else {
       lv_obj_add_flag(s_chrono_dot, LV_OBJ_FLAG_HIDDEN);
     }

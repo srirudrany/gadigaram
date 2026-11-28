@@ -100,10 +100,25 @@ static inline lv_obj_t *gad_create_tile_btn(lv_obj_t *parent, int x, int y, int 
   lv_obj_set_style_shadow_width(btn, 0, 0);
   lv_obj_set_style_pad_all(btn, 0, 0);
 
-  // Mechanical pressed state: subtle shift + brass border highlight
+  // Apple-like tactile compression & highlight on press
   lv_obj_set_style_bg_color(btn, lv_color_hex(COL_SLATE_HI_HEX), LV_STATE_PRESSED);
   lv_obj_set_style_border_color(btn, lv_color_hex(COL_SAND_HEX), LV_STATE_PRESSED);
-  lv_obj_set_style_translate_y(btn, 2, LV_STATE_PRESSED);
+  lv_obj_set_style_transform_pivot_x(btn, w / 2, 0);
+  lv_obj_set_style_transform_pivot_y(btn, h / 2, 0);
+  lv_obj_set_style_transform_scale(btn, 240, LV_STATE_PRESSED); // ~94% spring press
+
+  static const lv_style_prop_t tr_props[] = {
+    LV_STYLE_TRANSFORM_SCALE_X, LV_STYLE_TRANSFORM_SCALE_Y,
+    LV_STYLE_BG_COLOR, LV_STYLE_BORDER_COLOR, LV_STYLE_PROP_INV
+  };
+  static lv_style_transition_dsc_t tr_dsc;
+  static bool tr_init = false;
+  if (!tr_init) {
+    lv_style_transition_dsc_init(&tr_dsc, tr_props, lv_anim_path_overshoot, 110, 0, NULL);
+    tr_init = true;
+  }
+  lv_obj_set_style_transition(btn, &tr_dsc, 0);
+  lv_obj_set_style_transition(btn, &tr_dsc, LV_STATE_PRESSED);
 
   lv_obj_t *lbl = lv_label_create(btn);
   lv_label_set_text(lbl, text);

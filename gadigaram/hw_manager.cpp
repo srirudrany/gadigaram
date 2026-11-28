@@ -468,10 +468,23 @@ uint8_t hw_get_brightness() {
   return s_user_brightness;
 }
 
+void hw_fade_brightness(uint8_t from_lvl, uint8_t to_lvl, uint16_t duration_ms) {
+  const int steps = 12;
+  uint16_t step_ms = max((uint16_t)4, (uint16_t)(duration_ms / steps));
+  for (int i = 1; i <= steps; i++) {
+    float t = (float)i / (float)steps;
+    // Cubic ease-out for Apple-like natural OLED dimming/swelling
+    float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    uint8_t lvl = (uint8_t)roundf(from_lvl + (to_lvl - from_lvl) * e);
+    s_gfx->setBrightness(lvl);
+    delay(step_ms);
+  }
+}
+
 void hw_enter_sleep_power() {
   s_sleeping = true;
-  // Dim AMOLED to crisp low-power AOD brightness (only analog time stays visible)
-  s_gfx->setBrightness(32);
+  // Silky cubic ease-out OLED dim to Always-On brightness
+  hw_fade_brightness(s_user_brightness, 32, 180);
   // Turn off speaker amp & WiFi to save power (unless initial NTP sync is in progress)
   digitalWrite(46, LOW);
   if (!s_ntp_task_running && WiFi.getMode() != WIFI_OFF) {
@@ -485,8 +498,9 @@ void hw_enter_sleep_power() {
 void hw_exit_sleep_power() {
   setCpuFrequencyMhz(240);
   s_sleeping = false;
-  s_gfx->setBrightness(s_user_brightness);
   s_last_touch_ms = millis();
+  // Silky cubic ease-out OLED wake swell
+  hw_fade_brightness(32, s_user_brightness, 150);
 }
 
 bool hw_is_sleeping() {

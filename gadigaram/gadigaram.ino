@@ -45,12 +45,24 @@ void gadigaram_switch_screen(ScreenId id) {
     s_submenu_unlocked = true;
   }
 
+  ScreenId prev = s_cur_screen;
   s_cur_screen = id;
 
+  // Fluid watchOS-style directional screen transitions
   if (id == SCR_SLEEP) {
     lv_screen_load(s_screens[id]);
+  } else if (prev == SCR_SLEEP && id == SCR_WATCH) {
+    lv_screen_load_anim(s_screens[id], LV_SCR_LOAD_ANIM_FADE_IN, 160, 0, false);
+    ui_watch_trigger_wake_anim();
+  } else if (id == SCR_WATCH) {
+    // Returning home slides smoothly back from the left
+    lv_screen_load_anim(s_screens[id], LV_SCR_LOAD_ANIM_MOVE_RIGHT, 190, 0, false);
+  } else if (id == SCR_LOCK) {
+    // Passcode sheet rises smoothly from bottom like iOS/watchOS
+    lv_screen_load_anim(s_screens[id], LV_SCR_LOAD_ANIM_OVER_TOP, 190, 0, false);
   } else {
-    lv_screen_load_anim(s_screens[id], LV_SCR_LOAD_ANIM_FADE_IN, 150, 0, false);
+    // Entering an app glides smoothly in from the right
+    lv_screen_load_anim(s_screens[id], LV_SCR_LOAD_ANIM_MOVE_LEFT, 190, 0, false);
   }
   hw_reset_inactivity();
 }

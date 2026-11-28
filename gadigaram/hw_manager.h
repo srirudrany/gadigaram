@@ -38,9 +38,10 @@ void hw_tick();
 // Flush LVGL framebuffer to CO5300 AMOLED
 void hw_flush_display();
 
-// Display brightness & sleep power management
+// Display brightness & smooth OLED sleep/wake fades
 void hw_set_brightness(uint8_t level);
 uint8_t hw_get_brightness();
+void hw_fade_brightness(uint8_t from_lvl, uint8_t to_lvl, uint16_t duration_ms);
 void hw_enter_sleep_power();
 void hw_exit_sleep_power();
 bool hw_is_sleeping();

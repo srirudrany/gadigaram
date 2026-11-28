@@ -111,11 +111,29 @@ static void keypad_btn_cb(lv_event_t *e) {
     submit_pin();
   } else if (code >= 0 && code <= 9) {
     if (s_len < 4) {
+      int idx = s_len;
       s_pin[s_len++] = (char)('0' + code);
       s_pin[s_len] = '\0';
       lv_label_set_text(s_status_lbl, "LOCKED // ENTER CODE");
       lv_obj_set_style_text_color(s_status_lbl, LV_COL_MUTED, 0);
       update_dots(false);
+
+      // Apple-style spring pop animation on the newly filled PIN dot
+      if (s_dots[idx]) {
+        lv_obj_set_style_transform_pivot_x(s_dots[idx], 10, 0);
+        lv_obj_set_style_transform_pivot_y(s_dots[idx], 10, 0);
+        lv_anim_t pop;
+        lv_anim_init(&pop);
+        lv_anim_set_var(&pop, s_dots[idx]);
+        lv_anim_set_values(&pop, 140, 256);
+        lv_anim_set_duration(&pop, 140);
+        lv_anim_set_path_cb(&pop, lv_anim_path_overshoot);
+        lv_anim_set_exec_cb(&pop, [](void *var, int32_t v) {
+          lv_obj_set_style_transform_scale((lv_obj_t *)var, v, 0);
+        });
+        lv_anim_start(&pop);
+      }
+
       if (s_len == 4) {
         submit_pin();
       }
