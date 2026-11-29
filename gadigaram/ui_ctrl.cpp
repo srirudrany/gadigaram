@@ -244,8 +244,9 @@ void ui_ctrl_update() {
   }
 
   GadPowerInfo p = hw_get_power();
-  char pbuf[28];
-  snprintf(pbuf, sizeof(pbuf), "BATT %d%% · %s", p.battery_percent, hw_sd_mounted() ? "SD OK" : "NO SD");
+  GadActivityInfo act = hw_get_activity();
+  char pbuf[36];
+  snprintf(pbuf, sizeof(pbuf), "BATT %d%% · %lu STP", p.battery_percent, (unsigned long)act.steps);
   lv_label_set_text(s_pwr_sub, pbuf);
 
   int bri_pct = ((hw_get_brightness() - 30) * 100) / (255 - 30);

@@ -8,6 +8,7 @@
 #include "Arduino_GFX_Library.h"
 #include "Arduino_DriveBus_Library.h"
 #include "SensorPCF85063.hpp"
+#include "SensorQMI8658.hpp"
 #include "XPowersLib.h"
 #include "HWCDC.h"
 
@@ -38,8 +39,25 @@ static void IRAM_ATTR ft3168_isr(void) {
 static SensorPCF85063 s_rtc;
 static bool s_rtc_ok = false;
 
+static SensorQMI8658 s_imu;
+static bool s_imu_ok = false;
+
 static XPowersPMU s_pmu;
 static bool s_pmu_ok = false;
+
+// Always-on background essentials state (runs continuously even during sleep!)
+static uint32_t s_steps_nvs_base = 0;
+static uint32_t s_steps_hw_last = 0;
+static uint32_t s_steps_total = 0;
+static uint8_t s_steps_day = 0;
+static uint32_t s_last_step_move_ms = 0;
+static uint32_t s_last_nvs_save_ms = 0;
+static uint32_t s_last_imu_poll_ms = 0;
+static bool s_hourly_chime_en = true;
+static bool s_move_alert_en = true;
+static uint8_t s_last_chime_hour = 255;
+static bool s_low_batt_warned = false;
+static uint8_t s_pending_bg_alert = 0; // 1=hourly, 2=move, 3=lowbatt
 
 static lv_display_t *s_disp = nullptr;
 static lv_color_t *s_draw_buf = nullptr;
@@ -361,6 +379,42 @@ bool hw_init() {
     USBSerial.println("[HW] PCF85063 RTC not detected");
   }
 
+  // 5b. 6-Axis IMU + Always-On Hardware Pedometer (QMI8658)
+  if (s_imu.begin(Wire, QMI8658_L_SLAVE_ADDRESS, IIC_SDA, IIC_SCL) ||
+      s_imu.begin(Wire, QMI8658_H_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
+    s_imu_ok = true;
+    s_imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G,
+                              SensorQMI8658::ACC_ODR_125Hz,
+                              SensorQMI8658::LPF_MODE_0);
+    s_imu.enableAccelerometer();
+    // Wrist-tuned hardware step detector (counts continuously in silicon even during sleep!)
+    s_imu.configPedometer(0x0032, 0x00CC, 0x0066, 0x00C8, 0x14, 0x04, 0x00, 0x02);
+    s_imu.enablePedometer();
+    USBSerial.println("[HW] QMI8658 IMU + Hardware Pedometer ready");
+  } else {
+    USBSerial.println("[HW] QMI8658 IMU not detected");
+  }
+
+  // Restore today's persisted steps & always-on essential preferences from NVS
+  {
+    GadTime boot_t = hw_get_time();
+    Preferences ep;
+    if (ep.begin("gad_ess", true)) {
+      s_hourly_chime_en = ep.getBool("chime", true);
+      s_move_alert_en   = ep.getBool("move", true);
+      uint8_t saved_day = ep.getUChar("day", boot_t.day);
+      if (saved_day == boot_t.day) {
+        s_steps_nvs_base = ep.getULong("steps", 0);
+      } else {
+        s_steps_nvs_base = 0;
+      }
+      ep.end();
+    }
+    s_steps_day = boot_t.day;
+    s_steps_total = s_steps_nvs_base;
+    s_last_step_move_ms = millis();
+  }
+
   // 6. 32GB SD Card (SD_MMC 1-bit mode) + config defaults
   SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_DATA);
   if (SD_MMC.begin("/sdcard", true)) {
@@ -446,6 +500,71 @@ void hw_tick() {
       s_pwr.battery_percent = constrain(s_pmu.getBatteryPercent(), 0, 100);
     } else {
       s_pwr.battery_percent = 100;
+    }
+
+    // Always-on Low-Battery Guard (works even during sleep)
+    if (!s_pwr.charging && s_pwr.battery_percent <= 15 && !s_low_batt_warned) {
+      s_low_batt_warned = true;
+      s_pending_bg_alert = 3;
+    } else if (s_pwr.charging || s_pwr.battery_percent >= 22) {
+      s_low_batt_warned = false;
+    }
+  }
+
+  // Poll QMI8658 hardware pedometer & always-on essentials every 1000 ms (works even when display is off/asleep!)
+  if (now - s_last_imu_poll_ms >= 1000) {
+    s_last_imu_poll_ms = now;
+    GadTime t = hw_get_time();
+
+    // Midnight auto-reset of daily step counter
+    if (t.day != s_steps_day && s_steps_day != 0) {
+      s_steps_day = t.day;
+      s_steps_nvs_base = 0;
+      s_steps_hw_last = 0;
+      s_steps_total = 0;
+      if (s_imu_ok) s_imu.clearPedometerCounter();
+      Preferences ep;
+      if (ep.begin("gad_ess", false)) {
+        ep.putUChar("day", s_steps_day);
+        ep.putULong("steps", 0);
+        ep.end();
+      }
+    }
+
+    if (s_imu_ok) {
+      uint32_t hw_steps = s_imu.getPedometerCounter();
+      if (hw_steps != s_steps_hw_last) {
+        s_steps_hw_last = hw_steps;
+        s_steps_total = s_steps_nvs_base + hw_steps;
+        s_last_step_move_ms = now;
+      }
+      // Persist steps to NVS every 30s when changed
+      if (now - s_last_nvs_save_ms >= 30000) {
+        s_last_nvs_save_ms = now;
+        Preferences ep;
+        if (ep.begin("gad_ess", false)) {
+          ep.putUChar("day", s_steps_day);
+          ep.putULong("steps", s_steps_total);
+          ep.end();
+        }
+      }
+    }
+
+    // Always-on Hourly Chime (vintage watch Sonnerie, 08:00 - 22:00)
+    if (s_hourly_chime_en && t.minute == 0 && t.second <= 2 && t.hour >= 8 && t.hour <= 22) {
+      if (t.hour != s_last_chime_hour) {
+        s_last_chime_hour = t.hour;
+        if (s_pending_bg_alert == 0) s_pending_bg_alert = 1;
+      }
+    }
+
+    // Always-on Sedentary / Move Reminder (45 min without steps, 09:00 - 21:00)
+    if (s_move_alert_en && t.hour >= 9 && t.hour <= 21) {
+      uint32_t idle_min = (now - s_last_step_move_ms) / 60000UL;
+      if (idle_min >= 45) {
+        s_last_step_move_ms = now; // reset timer for next 45-min window
+        if (s_pending_bg_alert == 0) s_pending_bg_alert = 2;
+      }
     }
   }
 }
@@ -636,4 +755,57 @@ bool hw_consume_boot_press() {
     return true;
   }
   return false;
+}
+
+GadActivityInfo hw_get_activity() {
+  GadActivityInfo info;
+  info.steps = s_steps_total;
+  info.goal_steps = 8000;
+  info.distance_km = (float)s_steps_total * 0.00074f; // ~0.74 m average stride
+  info.calories = (uint32_t)((float)s_steps_total * 0.042f);
+  info.idle_minutes = (uint16_t)((millis() - s_last_step_move_ms) / 60000UL);
+  info.imu_ready = s_imu_ok;
+  return info;
+}
+
+void hw_reset_steps() {
+  s_steps_nvs_base = 0;
+  s_steps_hw_last = 0;
+  s_steps_total = 0;
+  s_last_step_move_ms = millis();
+  if (s_imu_ok) s_imu.clearPedometerCounter();
+  Preferences ep;
+  if (ep.begin("gad_ess", false)) {
+    ep.putULong("steps", 0);
+    ep.end();
+  }
+}
+
+bool hw_get_hourly_chime() { return s_hourly_chime_en; }
+
+void hw_set_hourly_chime(bool en) {
+  s_hourly_chime_en = en;
+  Preferences ep;
+  if (ep.begin("gad_ess", false)) {
+    ep.putBool("chime", en);
+    ep.end();
+  }
+}
+
+bool hw_get_move_alert() { return s_move_alert_en; }
+
+void hw_set_move_alert(bool en) {
+  s_move_alert_en = en;
+  s_last_step_move_ms = millis();
+  Preferences ep;
+  if (ep.begin("gad_ess", false)) {
+    ep.putBool("move", en);
+    ep.end();
+  }
+}
+
+uint8_t hw_consume_bg_alert() {
+  uint8_t a = s_pending_bg_alert;
+  s_pending_bg_alert = 0;
+  return a;
 }

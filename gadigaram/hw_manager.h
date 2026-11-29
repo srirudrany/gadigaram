@@ -72,3 +72,22 @@ void hw_set_pin(const char *pin);
 // Physical button events (consumed once)
 bool hw_consume_pwr_short_press();
 bool hw_consume_boot_press();
+
+// Always-on background essentials (QMI8658 hardware pedometer, hourly chime, move alert, low-batt guard)
+struct GadActivityInfo {
+  uint32_t steps;
+  uint32_t goal_steps;
+  float distance_km;
+  uint32_t calories;
+  uint16_t idle_minutes;
+  bool imu_ready;
+};
+
+GadActivityInfo hw_get_activity();
+void hw_reset_steps();
+bool hw_get_hourly_chime();
+void hw_set_hourly_chime(bool en);
+bool hw_get_move_alert();
+void hw_set_move_alert(bool en);
+// Returns 0=none, 1=hourly chime, 2=move reminder, 3=low battery warning
+uint8_t hw_consume_bg_alert();

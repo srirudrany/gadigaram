@@ -143,6 +143,25 @@ void loop() {
     gadigaram_switch_screen(SCR_CHRONO);
   }
 
+  // Always-on background essentials chimes (run even when display is off/asleep!)
+  uint8_t bg_alert = hw_consume_bg_alert();
+  if (bg_alert == 1) {
+    // Classic vintage hourly Sonnerie double-chime
+    audio_play_ui_chime(880, 90);
+    delay(70);
+    audio_play_ui_chime(1174, 120);
+  } else if (bg_alert == 2) {
+    // Gentle 45-minute Move / Stand-Up reminder
+    audio_play_ui_chime(660, 100);
+    delay(80);
+    audio_play_ui_chime(880, 110);
+  } else if (bg_alert == 3) {
+    // Low-battery guard alert (<= 15%)
+    audio_play_ui_chime(440, 150);
+    delay(90);
+    audio_play_ui_chime(330, 180);
+  }
+
   // Touch-to-wake handling
   if (hw_consume_wake_event()) {
     wake_from_sleep();
